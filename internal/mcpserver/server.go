@@ -121,7 +121,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, tool("list_targets", "List configured database target aliases and non-secret safety metadata."), s.listTargets)
 	mcp.AddTool(s.mcp, tool("inspect_target", "Inspect one configured target without exposing its host, username, or credentials."), s.inspectTarget)
 	mcp.AddTool(s.mcp, tool("schema_list_tables", "List visible tables and views for one configured target."), s.listTables)
-	mcp.AddTool(s.mcp, tool("schema_describe_table", "Describe columns and indexes for one visible table or view."), s.describeTable)
+	mcp.AddTool(s.mcp, tool("schema_describe_table", "Describe columns and indexes for one visible table or view. MySQL and PostgreSQL also return visible declared foreign keys in both directions, with ordered child-to-parent column pairs."), s.describeTable)
 	mcp.AddTool(s.mcp, tool("query_select", "Execute one advanced read-only SELECT against an explicit target."), s.querySelect)
 	mcp.AddTool(s.mcp, tool("query_batch", "Execute multiple validated SELECT queries in one consistent transaction snapshot."), s.queryBatch)
 	mcp.AddTool(s.mcp, tool("query_explain", "Return an engine-native non-executing plan for a validated read-only SELECT."), s.queryExplain)

@@ -97,11 +97,12 @@ type IndexDescription struct {
 }
 
 type TableDescription struct {
-	Target  string              `json:"target"`
-	Schema  string              `json:"schema"`
-	Table   string              `json:"table"`
-	Columns []ColumnDescription `json:"columns"`
-	Indexes []IndexDescription  `json:"indexes"`
+	Target      string              `json:"target"`
+	Schema      string              `json:"schema"`
+	Table       string              `json:"table"`
+	Columns     []ColumnDescription `json:"columns"`
+	Indexes     []IndexDescription  `json:"indexes"`
+	ForeignKeys *[]ForeignKey       `json:"foreign_keys,omitempty"`
 }
 
 type Validation struct {

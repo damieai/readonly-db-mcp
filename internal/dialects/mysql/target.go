@@ -708,7 +708,11 @@ func (t *Target) DescribeTable(ctx context.Context, schema, table string, fresh 
 	if err != nil {
 		return nil, err
 	}
-	result := &core.TableDescription{Target: t.config.Name, Schema: schema, Table: table, Columns: columns, Indexes: indexes}
+	foreignKeys, err := t.describeForeignKeys(queryCtx, schema, table)
+	if err != nil {
+		return nil, err
+	}
+	result := &core.TableDescription{ForeignKeys: foreignKeys, Target: t.config.Name, Schema: schema, Table: table, Columns: columns, Indexes: indexes}
 	if err := enforceMetadataBudget(result, t.limits.MaxResultBytes); err != nil {
 		return nil, err
 	}

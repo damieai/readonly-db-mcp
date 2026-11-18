@@ -168,6 +168,9 @@ func (t *Target) DescribeTable(ctx context.Context, schema, table string, fresh 
 		}
 		cols = append(cols, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, sanitize(err)
+	}
 	rows.Close()
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("table is not visible to this target")
@@ -187,7 +190,14 @@ func (t *Target) DescribeTable(ctx context.Context, schema, table string, fresh 
 		x.Expressions = []string{definition}
 		indexes = append(indexes, x)
 	}
-	result := &core.TableDescription{Target: t.cfg.Name, Schema: schema, Table: table, Columns: cols, Indexes: indexes}
+	if err := rows.Err(); err != nil {
+		return nil, sanitize(err)
+	}
+	foreignKeys, err := t.describeForeignKeys(qctx, schema, table)
+	if err != nil {
+		return nil, err
+	}
+	result := &core.TableDescription{ForeignKeys: foreignKeys, Target: t.cfg.Name, Schema: schema, Table: table, Columns: cols, Indexes: indexes}
 	if err := enforceMetadataBudget(result, t.limits.MaxResultBytes); err != nil {
 		return nil, err
 	}

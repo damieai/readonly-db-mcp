@@ -535,7 +535,7 @@ Use target inventory-test. Inspect the schema and verify whether transaction
 | `list_targets` | Lists aliases and non-secret target safety metadata. |
 | `inspect_target` | Shows one target's engine, environment and consistency. |
 | `schema_list_tables` | Lists visible tables and views. |
-| `schema_describe_table` | Shows columns and indexes. |
+| `schema_describe_table` | Shows columns, indexes, and visible declared foreign keys on MySQL and PostgreSQL. |
 | `query_select` | Runs one validated SELECT. |
 | `query_batch` | Runs several SELECTs in one read-only transaction snapshot. |
 | `query_explain` | Returns an engine-native non-executing plan for a validated SELECT. |
@@ -548,6 +548,13 @@ Use target inventory-test. Inspect the schema and verify whether transaction
 | `redis_batch` | Runs a bounded read-only Redis batch; non-atomic commands execute sequentially to bound retained reply memory. |
 | `qdrant_read` | Executes scoped native Qdrant metadata, dense/sparse/hybrid queries, query batches/groups, scroll, retrieve, count and facet reads. |
 | `mongodb_read` | Reads scoped MongoDB collection metadata, native find/count and reviewed read-only aggregation in Extended JSON. |
+
+On MySQL and PostgreSQL, `schema_describe_table.foreign_keys` lists visible
+incoming and outgoing constraints. Each entry names the child and parent schema
+and table and pairs their columns in declaration order. An empty array means
+the catalog yielded no visible declared relationships. Other engines omit this
+field. See the [order/payment/refund reconciliation example](examples/reconciliation/README.md)
+for a two-engine fixture, read-only queries and expected differences.
 
 Every database tool requires an exact target alias. There is deliberately no
 stateful `USE DATABASE` tool and no tool accepts a host, DSN, username or

@@ -125,6 +125,7 @@ func cloneMetadata(v any) any {
 		return append([]core.TableSummary(nil), x...)
 	case *core.TableDescription:
 		y := *x
+		y.ForeignKeys = core.CloneForeignKeys(x.ForeignKeys)
 		y.Columns = append([]core.ColumnDescription(nil), x.Columns...)
 		y.Indexes = make([]core.IndexDescription, len(x.Indexes))
 		for i := range x.Indexes {
