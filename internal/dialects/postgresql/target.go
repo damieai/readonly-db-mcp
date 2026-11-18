@@ -30,6 +30,7 @@ import (
 	"github.com/your-org/readonly-db-mcp/internal/core"
 	"github.com/your-org/readonly-db-mcp/internal/dialects/postgresql/vectorproof"
 	"github.com/your-org/readonly-db-mcp/internal/metrics"
+	"github.com/your-org/readonly-db-mcp/internal/queryplan"
 )
 
 type Target struct {
@@ -453,7 +454,11 @@ func (t *Target) execute(ctx context.Context, op, q string, r core.QueryRequest,
 		return nil, err
 	}
 	encoded, _ := json.Marshal(result)
-	t.audit(qctx, audit.Event{QueryID: result.QueryID, Target: t.cfg.Name, Operation: op, Fingerprint: v.Fingerprint, Tables: v.Tables, Decision: "allowed", Rows: result.RowCount, Truncated: result.Truncated, Duration: time.Since(started), ResponseBytes: len(encoded)})
+	responseBytes := len(encoded)
+	if op == "query_explain" {
+		responseBytes += queryplan.Attach(result, t.limits.MaxResultBytes-responseBytes)
+	}
+	t.audit(qctx, audit.Event{QueryID: result.QueryID, Target: t.cfg.Name, Operation: op, Fingerprint: v.Fingerprint, Tables: v.Tables, Decision: "allowed", Rows: result.RowCount, Truncated: result.Truncated, Duration: time.Since(started), ResponseBytes: responseBytes})
 	return result, nil
 }
 func (t *Target) collect(rows *sql.Rows, maxRows, byteBudget int) (*core.QueryResult, error) {

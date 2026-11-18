@@ -220,7 +220,7 @@ func TestLocalPostgreSQLVectorTLS(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	call := vectorMCPClient(t, ctx, cfg)
+	call := qualificationMCPClient(t, ctx, cfg)
 	probe := func(t *testing.T) int {
 		t.Helper()
 		var r core.QueryResult
@@ -343,7 +343,7 @@ func TestLocalPostgreSQLVectorLongRead(t *testing.T) {
 			_, _ = admin.ExecContext(cleanup, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='vector_reader'`)
 		}
 	}()
-	call := vectorMCPClient(t, ctx, cfg)
+	call := qualificationMCPClient(t, ctx, cfg)
 	// Exercise recursive binding before starting the long acceptance window.
 	var warm core.QueryResult
 	if err := call(ctx, "query_select", QueryInput{Target: "vectors", SQL: vectorLongReadSQL, Parameters: []any{time.Now().Add(3 * time.Second).UTC().Format(time.RFC3339Nano)}}, &warm); err != nil {

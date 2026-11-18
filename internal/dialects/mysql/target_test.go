@@ -21,10 +21,12 @@ func TestQueryUsesReadOnlyTransactionAndRollsBack(t *testing.T) {
 
 	target := testTarget(db)
 	mock.ExpectBegin()
+	mock.ExpectExec("SET SESSION max_execution_time = [1-9][0-9]*").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT id, status FROM items WHERE id = \\?").
 		WithArgs(float64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(42, "ready"))
 	mock.ExpectRollback()
+	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 
 	result, err := target.Query(context.Background(), core.QueryRequest{
 		SQL:        "SELECT id, status FROM items WHERE id = ?",
@@ -66,10 +68,12 @@ func TestQueryCapsRowsAndMarksTruncated(t *testing.T) {
 	target := testTarget(db)
 
 	mock.ExpectBegin()
+	mock.ExpectExec("SET SESSION max_execution_time = [1-9][0-9]*").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT id FROM items").WillReturnRows(
 		sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2),
 	)
 	mock.ExpectRollback()
+	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 	result, err := target.Query(context.Background(), core.QueryRequest{SQL: "SELECT id FROM items", MaxRows: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +96,10 @@ func TestQueryUsesResultCacheAfterValidatedMiss(t *testing.T) {
 	target.config.ResultCache.Enabled = true
 	target.resultCache = newResultCache(true, time.Minute, 10, 1<<20, 1<<20)
 	mock.ExpectBegin()
+	mock.ExpectExec("SET SESSION max_execution_time = [1-9][0-9]*").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT id FROM items").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectRollback()
+	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 	first, err := target.Query(context.Background(), core.QueryRequest{SQL: "SELECT id FROM items"})
 	if err != nil || first.CacheStatus != "miss" {
 		t.Fatalf("first=%#v err=%v", first, err)

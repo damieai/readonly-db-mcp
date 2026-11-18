@@ -28,6 +28,7 @@ import (
 	"github.com/your-org/readonly-db-mcp/internal/config"
 	"github.com/your-org/readonly-db-mcp/internal/core"
 	"github.com/your-org/readonly-db-mcp/internal/metrics"
+	"github.com/your-org/readonly-db-mcp/internal/queryplan"
 )
 
 type Target struct {
@@ -375,12 +376,20 @@ func (t *Target) execute(ctx context.Context, operation, query string, request c
 	defer t.recordDBStats()
 
 	dbStarted := time.Now()
-	tx, err := t.db.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
+	conn, release, err := t.timedSession(queryCtx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	defer release()
+	tx, err := conn.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "failed", Reason: "transaction_begin"})
 		return nil, sanitizeDBError(err)
 	}
 	defer tx.Rollback()
+	if err := setStatementDeadline(queryCtx, tx); err != nil {
+		return nil, sanitizeDBError(err)
+	}
 	rows, err := tx.QueryContext(queryCtx, query, request.Parameters...)
 	t.observe("database_to_rows", time.Since(dbStarted), operation)
 	if err != nil {
@@ -407,7 +416,11 @@ func (t *Target) execute(ctx context.Context, operation, query string, request c
 		return nil, err
 	}
 	encodedResult, _ := json.Marshal(result)
-	t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "allowed", Rows: result.RowCount, Truncated: result.Truncated, Duration: time.Since(started), ResponseBytes: len(encodedResult), CacheStatus: result.CacheStatus})
+	responseBytes := len(encodedResult)
+	if operation == "query_explain" {
+		responseBytes += queryplan.Attach(result, t.limits.MaxResultBytes-responseBytes)
+	}
+	t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "allowed", Rows: result.RowCount, Truncated: result.Truncated, Duration: time.Since(started), ResponseBytes: responseBytes, CacheStatus: result.CacheStatus})
 	t.observe("total", time.Since(started), operation)
 	t.count("requests", 1, operation, "allowed")
 	return result, nil

@@ -172,7 +172,7 @@ func TestLocalPostgreSQLDenseVectorsThroughMCP(t *testing.T) {
 	admin, reader, cfg := vectorPostgresFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
-	request := vectorMCPClient(t, ctx, cfg)
+	request := qualificationMCPClient(t, ctx, cfg)
 	call := func(tool string, input, out any) error {
 		return request(ctx, tool, input, out)
 	}

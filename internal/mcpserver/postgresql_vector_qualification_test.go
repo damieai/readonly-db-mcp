@@ -21,9 +21,8 @@ import (
 	"github.com/your-org/readonly-db-mcp/internal/registry"
 )
 
-// Keep qualification on the real configuration/registry/MCP path. The admin
-// returned by vectorPostgresFixture is used only for provisioning and observation.
-func vectorMCPClient(t *testing.T, ctx context.Context, cfg *config.Config) func(context.Context, string, any, any) error {
+// Exercise the public tools through the real target registry and MCP transport.
+func qualificationMCPClient(t *testing.T, ctx context.Context, cfg *config.Config) func(context.Context, string, any, any) error {
 	t.Helper()
 	targets, err := registry.Open(ctx, cfg, nil, nil)
 	if err != nil {
@@ -31,7 +30,7 @@ func vectorMCPClient(t *testing.T, ctx context.Context, cfg *config.Config) func
 	}
 	t.Cleanup(func() { targets.Close() })
 	a, b := mcp.NewInMemoryTransports()
-	ss, err := New(targets, slog.Default(), "vector-qualification").mcp.Connect(ctx, a, nil)
+	ss, err := New(targets, slog.Default(), "qualification").mcp.Connect(ctx, a, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +95,7 @@ func TestLocalPostgreSQLVectorRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	queries := [][]float64{point(), point(), point(), point()}
-	call := vectorMCPClient(t, ctx, cfg)
+	call := qualificationMCPClient(t, ctx, cfg)
 	for _, dtype := range []string{"vector", "halfvec"} {
 		column := "embedding"
 		if dtype == "halfvec" {
@@ -237,7 +236,7 @@ func TestLocalPostgreSQLVectorRecovery(t *testing.T) {
 	admin, _, cfg := vectorPostgresFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
-	call := vectorMCPClient(t, ctx, cfg)
+	call := qualificationMCPClient(t, ctx, cfg)
 	waitState := func(t *testing.T, check func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)

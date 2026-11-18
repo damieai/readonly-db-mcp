@@ -72,7 +72,12 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 
 	started := time.Now()
 	batchID := uuid.NewString()
-	tx, err := t.db.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
+	conn, release, err := t.timedSession(queryCtx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	defer release()
+	tx, err := conn.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, sanitizeDBError(err)
 	}
@@ -102,6 +107,9 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 		}
 		if maxRows > t.limits.MaxRows {
 			return nil, fmt.Errorf("batch query %d row limit exceeds configured maximum", i+1)
+		}
+		if err := setStatementDeadline(queryCtx, tx); err != nil {
+			return nil, sanitizeDBError(err)
 		}
 		rows, err := tx.QueryContext(queryCtx, query.SQL, query.Parameters...)
 		if err != nil {

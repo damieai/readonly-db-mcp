@@ -23,10 +23,12 @@ func TestBatchQueryCapsCombinedOutput(t *testing.T) {
 	target.limits.MaxResultBytes = 600
 
 	mock.ExpectBegin()
+	mock.ExpectExec("SET SESSION max_execution_time = [1-9][0-9]*").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT value FROM first_table").WillReturnRows(
 		sqlmock.NewRows([]string{"value"}).AddRow(strings.Repeat("a", 160)),
 	)
 	mock.ExpectRollback()
+	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 
 	result, err := target.BatchQuery(context.Background(), core.BatchRequest{Queries: []core.QueryRequest{
 		{SQL: "SELECT value FROM first_table"},

@@ -45,7 +45,17 @@ type PostgreSQLQueryOptions struct {
 	IVFFlatIterativeScan  *string  `json:"ivfflat_iterative_scan,omitempty"`
 }
 
+type PlanSummary struct {
+	Format                          string         `json:"format"`
+	FullScanNodes                   int            `json:"full_scan_nodes"`
+	JoinOperators                   map[string]int `json:"join_operators"`
+	EstimatedCost                   *float64       `json:"estimated_cost,omitempty"`
+	MaxEstimatedOutputRows          *float64       `json:"max_estimated_output_rows,omitempty"`
+	MaxEstimatedRowsExaminedPerScan *float64       `json:"max_estimated_rows_examined_per_scan,omitempty"`
+}
+
 type QueryResult struct {
+	PlanSummary    *PlanSummary     `json:"plan_summary,omitempty"`
 	QueryID        string           `json:"query_id"`
 	Target         string           `json:"target"`
 	Engine         string           `json:"engine"`

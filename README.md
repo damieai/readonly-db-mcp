@@ -576,6 +576,30 @@ Encode integers larger than JavaScript's safe integer range as strings.
 MySQL parameters use `?`; PostgreSQL uses `$1`, `$2`; SQL Server uses `@p1`,
 `@p2`, and so on. The selected target reports its `parameter_style`.
 
+### Query plan preflight
+
+Call `query_explain` with the same SQL, parameters and target as the intended
+read. MySQL and PostgreSQL return the native plan and, when it fits, a
+`plan_summary` containing the number of full-scan nodes, join operators and
+optimizer estimates. A query returning ten rows can still scan a whole input
+or join many rows. Compare estimates within one engine and inspect the native
+nodes to locate the work.
+
+`estimated_cost` is the optimizer's root cost in its own units.
+`max_estimated_output_rows` is the largest reported node or join-prefix
+output estimate. MySQL's legacy JSON format also reports the largest
+`rows_examined_per_scan` estimate. The legacy `nested_loop` count describes
+join steps in the JSON structure; the native plan gives the join-buffer
+algorithm where available. These figures are planning estimates. Summaries
+are optional for incomplete, unrecognized or oversized plans (256 KiB input,
+128 levels) and when the response budget only fits the native result.
+
+MySQL sets the server's SELECT execution timer from the time remaining before
+each query, including successive batch members. A client cancellation can
+return while MySQL is still executing a CPU-bound read. The native timer
+continues to apply on the server. See the [plan and cancellation acceptance
+record](docs/qualification/sql-plan-and-cancellation.md) for measured timings.
+
 ### Performance controls
 
 Database-backed tools share one bounded admission controller. Metadata has a
