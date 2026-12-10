@@ -40,10 +40,10 @@ type Neo4jExplainInput struct {
 }
 
 func (s *Server) registerNeo4jTools() {
-	mcp.AddTool(s.mcp, tool("neo4j_read", "Run bounded read-only Cypher against an attested Neo4j graph target."), s.neo4jRead)
-	mcp.AddTool(s.mcp, tool("neo4j_batch_read", "Run bounded Cypher reads sequentially in one attested Neo4j read-committed transaction."), s.neo4jBatchRead)
-	mcp.AddTool(s.mcp, tool("neo4j_explain", "Return a bounded non-executing plan for native Cypher on an attested Neo4j graph."), s.neo4jExplain)
-	mcp.AddTool(s.mcp, tool("neo4j_metadata", "Inspect bounded Neo4j index, constraint, label or relationship metadata."), s.neo4jMetadata)
+	addTool(s, tool("neo4j_read", "Run bounded read-only Cypher against an attested Neo4j graph target."), s.neo4jRead)
+	addTool(s, tool("neo4j_batch_read", "Run bounded Cypher reads sequentially in one attested Neo4j read-committed transaction."), s.neo4jBatchRead)
+	addTool(s, tool("neo4j_explain", "Return a bounded non-executing plan for native Cypher on an attested Neo4j graph."), s.neo4jExplain)
+	addTool(s, tool("neo4j_metadata", "Inspect bounded Neo4j index, constraint, label or relationship metadata."), s.neo4jMetadata)
 }
 
 func (s *Server) neo4jExplain(ctx context.Context, _ *mcp.CallToolRequest, input Neo4jExplainInput) (*mcp.CallToolResult, core.Neo4jExplainResult, error) {

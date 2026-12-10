@@ -84,6 +84,7 @@ type QueryInput struct {
 	Parameters        []any                        `json:"parameters,omitempty" jsonschema:"Positional JSON scalar values matching the selected target's placeholder style"`
 	TimeoutMS         int                          `json:"timeout_ms,omitempty" jsonschema:"Optional query timeout in milliseconds, capped by server configuration"`
 	MaxRows           int                          `json:"max_rows,omitempty" jsonschema:"Optional result row cap, capped by server configuration"`
+	RowFormat         string                       `json:"row_format,omitempty" jsonschema:"objects (default) keys every row by column name; arrays returns each row as values in columns order, without repeating the column names"`
 	Purpose           string                       `json:"purpose,omitempty" jsonschema:"Short human-readable reason for the query; never include secrets"`
 }
 
@@ -92,6 +93,7 @@ type BatchInput struct {
 	Target            string                       `json:"target" jsonschema:"Exact target alias returned by list_targets"`
 	Queries           []BatchQueryInput            `json:"queries" jsonschema:"Read-only queries executed sequentially in one database snapshot"`
 	TimeoutMS         int                          `json:"timeout_ms,omitempty" jsonschema:"Timeout for the entire batch in milliseconds"`
+	RowFormat         string                       `json:"row_format,omitempty" jsonschema:"objects (default) or arrays for every result in the batch; arrays returns each row as values in columns order"`
 }
 
 type BatchQueryInput struct {
@@ -118,16 +120,16 @@ type RedisBatchInput struct {
 }
 
 func (s *Server) registerTools() {
-	mcp.AddTool(s.mcp, tool("list_targets", "List configured database target aliases and non-secret safety metadata."), s.listTargets)
-	mcp.AddTool(s.mcp, tool("inspect_target", "Inspect one configured target without exposing its host, username, or credentials."), s.inspectTarget)
-	mcp.AddTool(s.mcp, tool("schema_list_tables", "List visible tables and views for one configured target."), s.listTables)
-	mcp.AddTool(s.mcp, tool("schema_describe_table", "Describe columns and indexes for one visible table or view. MySQL and PostgreSQL also return visible declared foreign keys in both directions, with ordered child-to-parent column pairs."), s.describeTable)
-	mcp.AddTool(s.mcp, tool("query_select", "Execute one advanced read-only SELECT against an explicit target."), s.querySelect)
-	mcp.AddTool(s.mcp, tool("query_batch", "Execute multiple validated SELECT queries in one consistent transaction snapshot."), s.queryBatch)
-	mcp.AddTool(s.mcp, tool("query_explain", "Return an engine-native non-executing plan for a validated SELECT. MySQL and PostgreSQL include a bounded plan_summary with optimizer estimates and scan/join signals when available."), s.queryExplain)
-	mcp.AddTool(s.mcp, tool("mysql_vector_search", "Rank a complete, bounded MySQL SELECT candidate set by exact cosine, L2 or dot-product score over a JSON embedding column."), s.mysqlVectorSearch)
-	mcp.AddTool(s.mcp, tool("redis_command", "Execute one attested advanced read-only Redis command."), s.redisCommand)
-	mcp.AddTool(s.mcp, tool("redis_batch", "Execute a bounded batch of attested read-only Redis commands."), s.redisBatch)
+	addTool(s, tool("list_targets", "List configured database target aliases and non-secret safety metadata."), s.listTargets)
+	addTool(s, tool("inspect_target", "Inspect one configured target without exposing its host, username, or credentials."), s.inspectTarget)
+	addTool(s, tool("schema_list_tables", "List visible tables and views for one configured target."), s.listTables)
+	addTool(s, tool("schema_describe_table", "Describe columns and indexes for one visible table or view. MySQL and PostgreSQL also return visible declared foreign keys in both directions, with ordered child-to-parent column pairs."), s.describeTable)
+	addTool(s, tool("query_select", "Execute one advanced read-only SELECT against an explicit target."), s.querySelect)
+	addTool(s, tool("query_batch", "Execute multiple validated SELECT queries in one consistent transaction snapshot."), s.queryBatch)
+	addTool(s, tool("query_explain", "Return an engine-native non-executing plan for a validated SELECT. MySQL and PostgreSQL include a bounded plan_summary with optimizer estimates and scan/join signals when available."), s.queryExplain)
+	addTool(s, tool("mysql_vector_search", "Rank a complete, bounded MySQL SELECT candidate set by exact cosine, L2 or dot-product score over a JSON embedding column."), s.mysqlVectorSearch)
+	addTool(s, tool("redis_command", "Execute one attested advanced read-only Redis command."), s.redisCommand)
+	addTool(s, tool("redis_batch", "Execute a bounded batch of attested read-only Redis commands."), s.redisBatch)
 	s.registerElasticsearchTools()
 	s.registerQdrantTools()
 	s.registerMongoDBTools()
@@ -185,79 +187,87 @@ func (s *Server) describeTable(ctx context.Context, _ *mcp.CallToolRequest, inpu
 	return nil, *description, nil
 }
 
-func (s *Server) querySelect(ctx context.Context, _ *mcp.CallToolRequest, input QueryInput) (*mcp.CallToolResult, core.QueryResult, error) {
-	target, err := s.registry.GetSQL(input.Target)
+func (s *Server) querySelect(ctx context.Context, _ *mcp.CallToolRequest, input QueryInput) (*mcp.CallToolResult, QueryOutput, error) {
+	target, request, arrays, err := s.sqlQuery(input)
 	if err != nil {
-		return nil, core.QueryResult{}, err
+		return nil, QueryOutput{}, err
 	}
-	request, err := queryRequest(input.SQL, input.Parameters, input.TimeoutMS, input.MaxRows, input.Purpose)
-	if err != nil {
-		return nil, core.QueryResult{}, err
-	}
-	if input.PostgreSQLOptions != nil && target.Info().Engine != "postgresql" {
-		return nil, core.QueryResult{}, fmt.Errorf("postgresql_options are valid only for PostgreSQL targets")
-	}
-	request.PostgreSQLOptions = input.PostgreSQLOptions
 	result, err := target.Query(ctx, request)
 	if err != nil {
-		return nil, core.QueryResult{}, err
+		return nil, QueryOutput{}, err
 	}
-	return nil, *result, nil
+	return nil, QueryOutput{QueryResult: *result, arrays: arrays}, nil
 }
 
-func (s *Server) queryExplain(ctx context.Context, _ *mcp.CallToolRequest, input QueryInput) (*mcp.CallToolResult, core.QueryResult, error) {
+func (s *Server) queryExplain(ctx context.Context, _ *mcp.CallToolRequest, input QueryInput) (*mcp.CallToolResult, QueryOutput, error) {
+	target, request, arrays, err := s.sqlQuery(input)
+	if err != nil {
+		return nil, QueryOutput{}, err
+	}
+	result, err := target.Explain(ctx, request)
+	if err != nil {
+		return nil, QueryOutput{}, err
+	}
+	return nil, QueryOutput{QueryResult: *result, arrays: arrays}, nil
+}
+
+func (s *Server) sqlQuery(input QueryInput) (core.SQLTarget, core.QueryRequest, bool, error) {
 	target, err := s.registry.GetSQL(input.Target)
 	if err != nil {
-		return nil, core.QueryResult{}, err
+		return nil, core.QueryRequest{}, false, err
 	}
 	request, err := queryRequest(input.SQL, input.Parameters, input.TimeoutMS, input.MaxRows, input.Purpose)
 	if err != nil {
-		return nil, core.QueryResult{}, err
+		return nil, core.QueryRequest{}, false, err
+	}
+	arrays, err := parseRowFormat(input.RowFormat)
+	if err != nil {
+		return nil, core.QueryRequest{}, false, err
 	}
 	if input.PostgreSQLOptions != nil && target.Info().Engine != "postgresql" {
-		return nil, core.QueryResult{}, fmt.Errorf("postgresql_options are valid only for PostgreSQL targets")
+		return nil, core.QueryRequest{}, false, fmt.Errorf("postgresql_options are valid only for PostgreSQL targets")
 	}
 	request.PostgreSQLOptions = input.PostgreSQLOptions
-	result, err := target.Explain(ctx, request)
-	if err != nil {
-		return nil, core.QueryResult{}, err
-	}
-	return nil, *result, nil
+	return target, request, arrays, nil
 }
 
-func (s *Server) queryBatch(ctx context.Context, _ *mcp.CallToolRequest, input BatchInput) (*mcp.CallToolResult, core.BatchResult, error) {
+func (s *Server) queryBatch(ctx context.Context, _ *mcp.CallToolRequest, input BatchInput) (*mcp.CallToolResult, BatchOutput, error) {
 	if err := validateBatchCount(len(input.Queries)); err != nil {
-		return nil, core.BatchResult{}, err
+		return nil, BatchOutput{}, err
+	}
+	arrays, err := parseRowFormat(input.RowFormat)
+	if err != nil {
+		return nil, BatchOutput{}, err
 	}
 	target, err := s.registry.GetSQL(input.Target)
 	if err != nil {
-		return nil, core.BatchResult{}, err
+		return nil, BatchOutput{}, err
 	}
 	batchTarget, ok := any(target).(core.BatchTarget)
 	if !ok {
-		return nil, core.BatchResult{}, fmt.Errorf("target engine does not support batch snapshots")
+		return nil, BatchOutput{}, fmt.Errorf("target engine does not support batch snapshots")
 	}
 	timeout, err := durationMilliseconds(input.TimeoutMS)
 	if err != nil {
-		return nil, core.BatchResult{}, err
+		return nil, BatchOutput{}, err
 	}
 	if input.PostgreSQLOptions != nil && target.Info().Engine != "postgresql" {
-		return nil, core.BatchResult{}, fmt.Errorf("postgresql_options are valid only for PostgreSQL targets")
+		return nil, BatchOutput{}, fmt.Errorf("postgresql_options are valid only for PostgreSQL targets")
 	}
 	request := core.BatchRequest{Timeout: timeout, PostgreSQLOptions: input.PostgreSQLOptions}
 	request.Queries = make([]core.QueryRequest, 0, len(input.Queries))
 	for i, query := range input.Queries {
 		converted, err := queryRequest(query.SQL, query.Parameters, 0, query.MaxRows, query.Purpose)
 		if err != nil {
-			return nil, core.BatchResult{}, fmt.Errorf("query %d: %w", i+1, err)
+			return nil, BatchOutput{}, fmt.Errorf("query %d: %w", i+1, err)
 		}
 		request.Queries = append(request.Queries, converted)
 	}
 	result, err := batchTarget.BatchQuery(ctx, request)
 	if err != nil {
-		return nil, core.BatchResult{}, err
+		return nil, BatchOutput{}, err
 	}
-	return nil, *result, nil
+	return nil, BatchOutput{BatchResult: *result, arrays: arrays}, nil
 }
 
 func (s *Server) redisCommand(ctx context.Context, _ *mcp.CallToolRequest, input RedisCommandInput) (*mcp.CallToolResult, core.RedisResult, error) {

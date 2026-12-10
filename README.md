@@ -556,6 +556,12 @@ the catalog yielded no visible declared relationships. Other engines omit this
 field. See the [order/payment/refund reconciliation example](examples/reconciliation/README.md)
 for a two-engine fixture, read-only queries and expected differences.
 
+`query_select`, `query_explain` and `query_batch` accept an optional
+`row_format`. The default, `objects`, keys every row by column name. `arrays`
+returns each row as an array of values in `columns` order, which shrinks wide
+results by not repeating the column names. Values, limits and truncation are the
+same in both forms; `query_batch` applies the format to every result.
+
 Every database tool requires an exact target alias. There is deliberately no
 stateful `USE DATABASE` tool and no tool accepts a host, DSN, username or
 password.

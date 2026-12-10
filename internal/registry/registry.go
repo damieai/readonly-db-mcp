@@ -22,6 +22,7 @@ import (
 	sqlitetarget "github.com/your-org/readonly-db-mcp/internal/dialects/sqlite"
 	sqlservertarget "github.com/your-org/readonly-db-mcp/internal/dialects/sqlserver"
 	"github.com/your-org/readonly-db-mcp/internal/metrics"
+	"golang.org/x/sync/errgroup"
 )
 
 type Registry struct {
@@ -44,41 +45,85 @@ func Open(ctx context.Context, cfg *config.Config, auditor audit.Auditor, record
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for _, name := range names {
-		targetCfg := cfg.Targets[name]
-		var target core.Target
-		var err error
-		switch targetCfg.Engine {
-		case config.EngineElasticsearch:
-			target, err = estarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineQdrant:
-			target, err = qdranttarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineMongoDB:
-			target, err = mongodbtarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineMySQL:
-			target, err = mysqltarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EnginePostgreSQL:
-			target, err = postgresqltarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineSQLServer:
-			target, err = sqlservertarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineRedis:
-			target, err = redistarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineSQLite:
-			target, err = sqlitetarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineDuckDB:
-			target, err = duckdbtarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		case config.EngineNeo4j:
-			target, err = neo4jtarget.Open(ctx, targetCfg, cfg.Limits, controller, auditor, recorder)
-		default:
-			err = fmt.Errorf("unsupported database engine %q", targetCfg.Engine)
-		}
-		if err != nil {
-			_ = registry.Close()
-			return nil, err
-		}
-		registry.targets[name] = target
+
+	targets, err := openAll(names, func(name string) (core.Target, error) {
+		return openTarget(ctx, cfg.Targets[name], cfg.Limits, controller, auditor, recorder)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, name := range names {
+		registry.targets[name] = targets[i]
 	}
 	return registry, nil
+}
+
+// openAll connects and verifies the named targets side by side, so startup
+// costs about as long as the slowest target instead of the sum of all of
+// them. Startup stays all-or-nothing: it returns either every target, in the
+// order of names, or none of them. On failure it closes the targets that did
+// open and reports every failure in the order of names, so the message does
+// not depend on which connection happened to finish first.
+func openAll(names []string, open func(name string) (core.Target, error)) ([]core.Target, error) {
+	targets := make([]core.Target, len(names))
+	failures := make([]error, len(names))
+	var group errgroup.Group
+	group.SetLimit(maxConcurrentOpens)
+	for i, name := range names {
+		group.Go(func() error {
+			targets[i], failures[i] = open(name)
+			return nil
+		})
+	}
+	_ = group.Wait()
+	if err := errors.Join(failures...); err != nil {
+		for _, target := range targets {
+			if target != nil {
+				_ = target.Close()
+			}
+		}
+		return nil, err
+	}
+	return targets, nil
+}
+
+// maxConcurrentOpens bounds simultaneous handshakes for large configurations.
+const maxConcurrentOpens = 8
+
+func openTarget(ctx context.Context, targetCfg *config.TargetConfig, limits config.Limits, controller *admission.Controller, auditor audit.Auditor, recorder metrics.Recorder) (core.Target, error) {
+	switch targetCfg.Engine {
+	case config.EngineElasticsearch:
+		return asTarget(estarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineQdrant:
+		return asTarget(qdranttarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineMongoDB:
+		return asTarget(mongodbtarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineMySQL:
+		return asTarget(mysqltarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EnginePostgreSQL:
+		return asTarget(postgresqltarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineSQLServer:
+		return asTarget(sqlservertarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineRedis:
+		return asTarget(redistarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineSQLite:
+		return asTarget(sqlitetarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineDuckDB:
+		return asTarget(duckdbtarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	case config.EngineNeo4j:
+		return asTarget(neo4jtarget.Open(ctx, targetCfg, limits, controller, auditor, recorder))
+	default:
+		return nil, fmt.Errorf("unsupported database engine %q", targetCfg.Engine)
+	}
+}
+
+// asTarget keeps a failed Open's nil pointer from becoming a non-nil
+// core.Target, which openAll would then try to close.
+func asTarget[T core.Target](target T, err error) (core.Target, error) {
+	if err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 func (r *Registry) GetNeo4j(name string) (core.Neo4jTarget, error) {

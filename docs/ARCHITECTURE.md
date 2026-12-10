@@ -28,7 +28,13 @@ dedicated SELECT-only SQL identity / read-key-only Redis ACL
 
 - `cmd/readonly-db-mcp`: flags, signal handling and process lifecycle.
 - `internal/mcpserver`: MCP input/output contracts; no SQL implementation.
+  Typed tools encode each result once and reuse those bytes for the structured
+  and text content. SQL tools accept `row_format: arrays` to return rows as
+  values in `columns` order instead of objects that repeat the column names.
 - `internal/registry`: exact-alias target lookup and lifecycle ownership.
+  Targets connect and attest concurrently, at most eight at a time. Startup is
+  all-or-nothing: one failing target closes the others, and every failure is
+  reported in target-name order.
 - `internal/core`: engine-neutral target and result contracts.
 - `internal/dialects/mysql`: MySQL connection, grant attestation, AST policy,
   metadata reads and bounded result collection.
