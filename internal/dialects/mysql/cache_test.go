@@ -34,7 +34,7 @@ func TestMetadataCacheClonesAndExpires(t *testing.T) {
 func TestResultCacheClones(t *testing.T) {
 	c := newResultCache(true, time.Minute, 2, 4096, 4096)
 	r := &core.QueryResult{Rows: []map[string]any{{"v": "safe"}}}
-	c.put("k", r)
+	c.put("k", r, 64)
 	got, _, ok := c.get("k")
 	if !ok {
 		t.Fatal("miss")
@@ -66,10 +66,14 @@ func TestExactQueryBudget(t *testing.T) {
 	empty.RowCount = 0
 	base, _ := json.Marshal(&empty)
 	full, _ := json.Marshal(r)
-	if err := enforceQueryBudget(r, (len(base)+len(full))/2); err != nil {
+	size, err := enforceQueryBudget(r, (len(base)+len(full))/2)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !r.Truncated || r.RowCount >= 2 {
 		t.Fatalf("not truncated: %#v", r)
+	}
+	if trimmed, _ := json.Marshal(r); size != len(trimmed) {
+		t.Fatalf("reported size %d, encoded size %d", size, len(trimmed))
 	}
 }

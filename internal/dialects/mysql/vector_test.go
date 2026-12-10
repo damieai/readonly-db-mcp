@@ -25,7 +25,6 @@ func TestVectorSearchRanksCompleteReadOnlyCandidateSet(t *testing.T) {
 			AddRow("far", `[0,1]`).AddRow("near", `[1,0]`).AddRow("other", `[0.8,0.2]`),
 	)
 	mock.ExpectRollback()
-	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 	result, err := target.VectorSearch(context.Background(), core.MySQLVectorRequest{
 		SQL: query, Parameters: []any{"team-a"}, EmbeddingColumn: "embedding",
 		Vector: []float64{1, 0}, Metric: "cosine", TopK: 2, MaxCandidates: 3,
@@ -66,7 +65,6 @@ func TestVectorSearchRejectsPartialAndMalformedCandidates(t *testing.T) {
 			mock.ExpectExec("SET SESSION max_execution_time = [1-9][0-9]*").WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectQuery("SELECT id, embedding FROM items").WillReturnRows(test.rows)
 			mock.ExpectRollback()
-			mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 			_, err = target.VectorSearch(context.Background(), core.MySQLVectorRequest{
 				SQL: "SELECT id, embedding FROM items", EmbeddingColumn: "embedding",
 				Vector: []float64{1, 0}, Metric: "l2", TopK: 1, MaxCandidates: 1,
@@ -117,7 +115,6 @@ func TestVectorSearchRejectsClippedEmbedding(t *testing.T) {
 		sqlmock.NewRows([]string{"embedding"}).AddRow(`[1,0]`),
 	)
 	mock.ExpectRollback()
-	mock.ExpectExec("SET SESSION max_execution_time = 2000").WillReturnResult(sqlmock.NewResult(0, 0))
 	_, err = target.VectorSearch(context.Background(), core.MySQLVectorRequest{
 		SQL: "SELECT embedding FROM items", EmbeddingColumn: "embedding",
 		Vector: []float64{1, 0}, Metric: "l2", TopK: 1, MaxCandidates: 1,

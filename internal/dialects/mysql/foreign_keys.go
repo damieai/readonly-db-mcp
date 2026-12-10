@@ -9,7 +9,10 @@ import (
 // KEY_COLUMN_USAGE can hide individual columns of a composite key. Require a
 // whole-table or schema SELECT on each endpoint before collecting its pairs.
 // These privilege views expose this SELECT-only account's grants.
-const foreignKeysSQL = `
+//
+// The statement is split after its top-level SELECT keyword, the only place
+// where MySQL honors the per-statement deadline hint.
+const foreignKeysHead = `
 WITH readable AS (
     SELECT TABLE_SCHEMA AS db_name, TABLE_NAME AS tbl
       FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE = 'SELECT'
@@ -17,7 +20,9 @@ WITH readable AS (
     SELECT TABLE_SCHEMA, NULL
       FROM information_schema.SCHEMA_PRIVILEGES WHERE PRIVILEGE_TYPE = 'SELECT'
 )
-SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME,
+SELECT `
+
+const foreignKeysTail = ` k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME,
        p.TABLE_SCHEMA, p.TABLE_NAME, k.ORDINAL_POSITION, k.COLUMN_NAME, k.REFERENCED_COLUMN_NAME
   FROM information_schema.KEY_COLUMN_USAGE k
   JOIN information_schema.TABLES p
@@ -31,7 +36,11 @@ SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME,
  ORDER BY BINARY k.TABLE_SCHEMA, BINARY k.TABLE_NAME, BINARY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`
 
 func (t *Target) describeForeignKeys(ctx context.Context, schema, table string) (*[]core.ForeignKey, error) {
-	rows, err := t.db.QueryContext(ctx, foreignKeysSQL, schema, table, schema, table)
+	hint, err := catalogDeadlineHint(ctx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	rows, err := t.db.QueryContext(ctx, foreignKeysHead+hint+foreignKeysTail, schema, table, schema, table)
 	if err != nil {
 		return nil, sanitizeDBError(err)
 	}

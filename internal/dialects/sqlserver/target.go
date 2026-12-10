@@ -49,7 +49,6 @@ type Target struct {
 	defaultSchema    string
 	healthy          atomic.Bool
 	lastAttested     atomic.Int64
-	gate             sync.RWMutex
 	maintenanceStop  context.CancelFunc
 	maintenanceWG    sync.WaitGroup
 }
@@ -249,8 +248,6 @@ func (t *Target) Explain(ctx context.Context, request core.QueryRequest) (*core.
 		return nil, fmt.Errorf("query concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}
@@ -303,8 +300,6 @@ func (t *Target) execute(ctx context.Context, request core.QueryRequest, validat
 		return nil, fmt.Errorf("query concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}
@@ -589,6 +584,11 @@ func (t *Target) requireHealthy() error {
 	return nil
 }
 
+// Rechecks share admission and pool budgets with requests, but never wait for
+// running queries to release a target-wide lock: a waiting writer would stall
+// every new request behind the longest in-flight read. The check mutates no
+// target state besides the atomic health and freshness values, so new requests
+// fail closed as soon as a check fails or expires.
 func (t *Target) startPrivilegeRecheck() {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.maintenanceStop = cancel
@@ -605,7 +605,6 @@ func (t *Target) startPrivilegeRecheck() {
 				checkCtx, checkCancel := context.WithTimeout(ctx, t.cfg.Connection.ReadTimeout)
 				permit, err := t.admission.Acquire(checkCtx, t.cfg.Name, admission.Maintenance)
 				if err == nil {
-					t.gate.Lock()
 					identity, verifyErr := verifyIdentityAndPrivileges(checkCtx, t.db, t.cfg)
 					if verifyErr == nil && t.cfg.SQLServer.Attestor != nil {
 						cfg := *t.cfg
@@ -621,7 +620,6 @@ func (t *Target) startPrivilegeRecheck() {
 					} else {
 						t.healthy.Store(false)
 					}
-					t.gate.Unlock()
 					permit.Release()
 				} else {
 					t.healthy.Store(false)

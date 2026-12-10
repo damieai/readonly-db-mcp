@@ -43,7 +43,7 @@ func BenchmarkResponseBudget(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		copy := cloneQueryResult(r)
-		if err := enforceQueryBudget(copy, 1<<20); err != nil {
+		if _, err := enforceQueryBudget(copy, 1<<20); err != nil {
 			b.Fatal(err)
 		}
 	}

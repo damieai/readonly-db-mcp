@@ -54,8 +54,6 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 		return nil, fmt.Errorf("query concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}

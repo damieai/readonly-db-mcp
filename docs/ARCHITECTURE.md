@@ -102,6 +102,21 @@ deadline. Shorter connect, write, lock, discovery, or cleanup deadlines are
 permitted when they fail one phase quickly rather than reducing the execution
 budget.
 
+MySQL also enforces the remaining request deadline on the server. A pooled
+session keeps the `max_execution_time` of its previous request and no reset is
+sent on release, so every statement states its own limit. Caller SQL runs after
+`SET SESSION max_execution_time` inside its read-only transaction. The fixed
+catalog statements instead carry a `MAX_EXECUTION_TIME` optimizer hint directly
+after their top-level `SELECT`, which takes precedence over the session value
+without a round trip. That hint appears only in SQL this server owns; optimizer
+hints in caller SQL are still rejected. A new MySQL statement path must use one
+of the two forms, or it runs under whatever limit the session last carried.
+
+Periodic privilege rechecks share the admission and pool budgets with requests
+but take no target-wide lock. Health and freshness are atomic values, so a
+recheck neither waits for running reads nor stalls new requests behind them,
+and a failed recheck closes the target to new requests at once.
+
 New engines and driver upgrades must not introduce an implicit timeout below
 the remaining request deadline. Pool settings must map to actual driver hard
 ceilings, not merely preferred or minimum pool sizes. Cancellation tests must

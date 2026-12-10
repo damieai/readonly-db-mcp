@@ -2,7 +2,6 @@ package mysql
 
 import (
 	"container/list"
-	"encoding/json"
 	"sync"
 	"time"
 
@@ -45,12 +44,11 @@ func (c *resultCache) get(key string) (*core.QueryResult, time.Duration, bool) {
 	c.lru.MoveToFront(e)
 	return cloneQueryResult(v.result), time.Since(v.stored), true
 }
-func (c *resultCache) put(key string, r *core.QueryResult) {
-	if c == nil || !c.enabled || r.Truncated {
-		return
-	}
-	encoded, err := json.Marshal(r)
-	if err != nil || len(encoded) > c.maxEntryBytes {
+
+// put stores a complete result. encodedBytes is its encoded size, which the
+// caller already measured while enforcing the response budget.
+func (c *resultCache) put(key string, r *core.QueryResult, encodedBytes int) {
+	if c == nil || !c.enabled || r.Truncated || encodedBytes > c.maxEntryBytes {
 		return
 	}
 	c.mu.Lock()
@@ -59,9 +57,9 @@ func (c *resultCache) put(key string, r *core.QueryResult) {
 		c.remove(old)
 	}
 	now := time.Now()
-	e := c.lru.PushFront(&resultEntry{key: key, result: cloneQueryResult(r), stored: now, expires: now.Add(c.ttl), bytes: len(encoded)})
+	e := c.lru.PushFront(&resultEntry{key: key, result: cloneQueryResult(r), stored: now, expires: now.Add(c.ttl), bytes: encodedBytes})
 	c.items[key] = e
-	c.bytes += len(encoded)
+	c.bytes += encodedBytes
 	for len(c.items) > c.maxEntries || c.bytes > c.maxBytes {
 		c.remove(c.lru.Back())
 	}

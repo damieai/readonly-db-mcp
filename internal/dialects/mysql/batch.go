@@ -63,8 +63,6 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 		return nil, fmt.Errorf("query concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}
@@ -92,10 +90,26 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 		Database:    t.config.Database,
 		Results:     make([]*core.QueryResult, 0, len(request.Queries)),
 	}
+	// Each completed result is measured once. The batch size is then its small
+	// envelope plus those sizes, instead of re-encoding every earlier result
+	// before and after each query.
+	resultBytes := 0
+	batchSize := func() (int, error) {
+		shell := *result
+		shell.Results = []*core.QueryResult{}
+		encoded, err := json.Marshal(&shell)
+		if err != nil {
+			return 0, fmt.Errorf("encode batch result")
+		}
+		return len(encoded) + resultBytes + max(0, len(result.Results)-1), nil
+	}
 	for i, query := range request.Queries {
-		current, _ := json.Marshal(result)
+		current, err := batchSize()
+		if err != nil {
+			return nil, err
+		}
 		placeholder, _ := json.Marshal(&core.QueryResult{QueryID: fmt.Sprintf("%s/%d", batchID, i+1), Target: t.config.Name, Engine: t.config.Engine, Environment: t.config.Environment, Consistency: t.config.Consistency, Database: t.config.Database})
-		remaining := t.limits.MaxResultBytes - len(current) - len(placeholder) - 1
+		remaining := t.limits.MaxResultBytes - current - len(placeholder) - 1
 		if remaining < 1 {
 			result.Truncated = true
 			result.TruncationReason = "result_byte_limit"
@@ -116,7 +130,7 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 			t.record(queryCtx, audit.Event{QueryID: batchID, Target: t.config.Name, Operation: "query_batch", Fingerprint: validations[i].Fingerprint, Tables: validations[i].Tables, Decision: "failed", Reason: errorClass(err), Duration: time.Since(started)})
 			return nil, sanitizeDBError(err)
 		}
-		queryResult, collectErr := t.collectRows(rows, maxRows, remaining)
+		queryResult, rowBytes, collectErr := t.collectRows(rows, maxRows, remaining)
 		_ = rows.Close()
 		if collectErr != nil {
 			return nil, collectErr
@@ -128,53 +142,79 @@ func (t *Target) BatchQuery(ctx context.Context, request core.BatchRequest) (*co
 		queryResult.Consistency = t.config.Consistency
 		queryResult.Database = t.config.Database
 		queryResult.DurationMS = time.Since(started).Milliseconds()
+		itemBytes, err := encodedQuerySize(queryResult, rowBytes)
+		if err != nil {
+			return nil, err
+		}
 		result.Results = append(result.Results, queryResult)
-		for {
-			encoded, err := json.Marshal(result)
+		resultBytes += itemBytes
+		total, err := batchSize()
+		if err != nil {
+			return nil, err
+		}
+		if total > t.limits.MaxResultBytes {
+			// Rare: the result fit its row budget but not with its envelope.
+			// Drop trailing rows one at a time, then measure it again.
+			resultBytes -= itemBytes
+			for {
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					return nil, fmt.Errorf("encode batch result")
+				}
+				if len(encoded) <= t.limits.MaxResultBytes {
+					break
+				}
+				if len(queryResult.Rows) == 0 {
+					result.Results = result.Results[:len(result.Results)-1]
+					result.Truncated = true
+					result.TruncationReason = "result_byte_limit"
+					break
+				}
+				queryResult.Rows = queryResult.Rows[:len(queryResult.Rows)-1]
+				queryResult.RowCount = len(queryResult.Rows)
+				queryResult.Truncated = true
+				result.Truncated = true
+				result.TruncationReason = "result_byte_limit"
+			}
+			if len(result.Results) == 0 || result.Results[len(result.Results)-1] != queryResult {
+				break
+			}
+			encoded, err := json.Marshal(queryResult)
 			if err != nil {
 				return nil, fmt.Errorf("encode batch result")
 			}
-			if len(encoded) <= t.limits.MaxResultBytes {
-				break
-			}
-			if len(queryResult.Rows) == 0 {
-				result.Results = result.Results[:len(result.Results)-1]
-				result.Truncated = true
-				result.TruncationReason = "result_byte_limit"
-				break
-			}
-			queryResult.Rows = queryResult.Rows[:len(queryResult.Rows)-1]
-			queryResult.RowCount = len(queryResult.Rows)
-			queryResult.Truncated = true
-			result.Truncated = true
-			result.TruncationReason = "result_byte_limit"
-		}
-		if len(result.Results) == 0 || result.Results[len(result.Results)-1] != queryResult {
-			break
+			resultBytes += len(encoded)
 		}
 		result.CompletedQueries = len(result.Results)
 		t.record(queryCtx, audit.Event{QueryID: queryResult.QueryID, Target: t.config.Name, Operation: "query_batch_item", Fingerprint: validations[i].Fingerprint, Tables: validations[i].Tables, Decision: "allowed", Rows: len(queryResult.Rows), Truncated: queryResult.Truncated, Duration: time.Since(started)})
 	}
 	result.DurationMS = time.Since(started).Milliseconds()
-	if err := enforceBatchBudget(result, t.limits.MaxResultBytes); err != nil {
+	responseBytes, err := batchSize()
+	if err != nil {
 		return nil, err
 	}
-	encodedResult, _ := json.Marshal(result)
-	t.record(queryCtx, audit.Event{QueryID: batchID, Target: t.config.Name, Operation: "query_batch", Decision: "allowed", Rows: len(result.Results), Duration: time.Since(started), ResponseBytes: len(encodedResult), Truncated: result.Truncated, TruncationReason: result.TruncationReason})
+	if responseBytes > t.limits.MaxResultBytes {
+		if responseBytes, err = enforceBatchBudget(result, t.limits.MaxResultBytes); err != nil {
+			return nil, err
+		}
+	}
+	t.record(queryCtx, audit.Event{QueryID: batchID, Target: t.config.Name, Operation: "query_batch", Decision: "allowed", Rows: len(result.Results), Duration: time.Since(started), ResponseBytes: responseBytes, Truncated: result.Truncated, TruncationReason: result.TruncationReason})
 	return result, nil
 }
 
-func enforceBatchBudget(result *core.BatchResult, maxBytes int) error {
+// enforceBatchBudget trims trailing rows and results until the encoded batch
+// fits and returns its final encoded size.
+func enforceBatchBudget(result *core.BatchResult, maxBytes int) (int, error) {
 	for {
 		encoded, err := json.Marshal(result)
 		if err != nil {
-			return fmt.Errorf("encode batch result")
+			return 0, fmt.Errorf("encode batch result")
 		}
 		if len(encoded) <= maxBytes {
-			return nil
+			return len(encoded), nil
 		}
 		if len(result.Results) == 0 {
-			return fmt.Errorf("batch result metadata exceeds configured result-byte limit")
+			return 0, fmt.Errorf("batch result metadata exceeds configured result-byte limit")
 		}
 		last := result.Results[len(result.Results)-1]
 		if len(last.Rows) > 0 {

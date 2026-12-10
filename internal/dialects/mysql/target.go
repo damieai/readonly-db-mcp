@@ -49,7 +49,6 @@ type Target struct {
 	verifiedAt           atomic.Int64
 	policyRevision       string
 	healthy              atomic.Bool
-	gate                 sync.RWMutex
 	maintenanceStop      context.CancelFunc
 	maintenanceWG        sync.WaitGroup
 }
@@ -211,7 +210,7 @@ type identity struct {
 	ServerReadOnly bool
 }
 
-func inspectIdentity(ctx context.Context, db *sql.DB) (identity, []string, error) {
+func inspectIdentity(ctx context.Context, db identityReader) (identity, []string, error) {
 	var result identity
 	var readOnly, superReadOnly int
 	err := db.QueryRowContext(ctx,
@@ -285,30 +284,31 @@ func (t *Target) Query(ctx context.Context, request core.QueryRequest) (*core.Qu
 			cached.CacheStatus = "hit"
 			cached.CacheAgeMS = age.Milliseconds()
 			cached.DurationMS = 0
-			if err := enforceQueryBudget(cached, t.limits.MaxResultBytes); err != nil {
+			responseBytes, err := enforceQueryBudget(cached, t.limits.MaxResultBytes)
+			if err != nil {
 				return nil, err
 			}
-			encodedResult, _ := json.Marshal(cached)
-			t.record(ctx, audit.Event{QueryID: cached.QueryID, Target: t.config.Name, Operation: "query_select", Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "allowed", Rows: cached.RowCount, Truncated: cached.Truncated, ResponseBytes: len(encodedResult), CacheStatus: "hit"})
+			t.record(ctx, audit.Event{QueryID: cached.QueryID, Target: t.config.Name, Operation: "query_select", Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "allowed", Rows: cached.RowCount, Truncated: cached.Truncated, ResponseBytes: responseBytes, CacheStatus: "hit"})
 			return cached, nil
 		}
 	}
-	result, err := t.execute(ctx, "query_select", request.SQL, request, validation)
-	if err == nil {
-		if cacheKey != "" {
-			t.count("cache", 1, "query_select", "miss")
-			result.CacheStatus = "miss"
-		} else if t.config.ResultCache.Enabled {
-			result.CacheStatus = "bypass"
-		}
-		if budgetErr := enforceQueryBudget(result, t.limits.MaxResultBytes); budgetErr != nil {
-			return nil, budgetErr
-		}
-		if cacheKey != "" {
-			t.resultCache.put(cacheKey, result)
-		}
+	// The cache status is part of the bounded response, so execution sets it
+	// before its single budget check instead of re-encoding the result here.
+	cacheStatus := ""
+	if cacheKey != "" {
+		cacheStatus = "miss"
+	} else if t.config.ResultCache.Enabled {
+		cacheStatus = "bypass"
 	}
-	return result, err
+	result, responseBytes, err := t.executeSized(ctx, "query_select", request.SQL, request, validation, cacheStatus)
+	if err != nil {
+		return nil, err
+	}
+	if cacheKey != "" {
+		t.count("cache", 1, "query_select", "miss")
+		t.resultCache.put(cacheKey, result, responseBytes)
+	}
+	return result, nil
 }
 
 func (t *Target) validateRequest(request core.QueryRequest) error {
@@ -334,6 +334,13 @@ func (t *Target) Explain(ctx context.Context, request core.QueryRequest) (*core.
 }
 
 func (t *Target) execute(ctx context.Context, operation, query string, request core.QueryRequest, validation *core.Validation) (*core.QueryResult, error) {
+	result, _, err := t.executeSized(ctx, operation, query, request, validation, "")
+	return result, err
+}
+
+// executeSized also returns the exact encoded size of the bounded result, so
+// callers never encode a large result again just to measure it.
+func (t *Target) executeSized(ctx context.Context, operation, query string, request core.QueryRequest, validation *core.Validation, cacheStatus string) (*core.QueryResult, int, error) {
 	queryID := uuid.NewString()
 	started := time.Now()
 	timeout := request.Timeout
@@ -341,20 +348,20 @@ func (t *Target) execute(ctx context.Context, operation, query string, request c
 		timeout = t.limits.DefaultTimeout
 	}
 	if timeout > t.limits.MaxTimeout {
-		return nil, fmt.Errorf("requested timeout exceeds configured maximum")
+		return nil, 0, fmt.Errorf("requested timeout exceeds configured maximum")
 	}
 	maxRows := request.MaxRows
 	if maxRows <= 0 {
 		maxRows = t.limits.MaxRows
 	}
 	if maxRows > t.limits.MaxRows {
-		return nil, fmt.Errorf("requested row limit exceeds configured maximum")
+		return nil, 0, fmt.Errorf("requested row limit exceeds configured maximum")
 	}
 	if len(request.Parameters) > t.limits.MaxParameters {
-		return nil, fmt.Errorf("query has too many parameters")
+		return nil, 0, fmt.Errorf("query has too many parameters")
 	}
 	if err := validateParameters(request.Parameters, t.limits.MaxParameterBytes, t.limits.MaxParameterValueBytes); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -365,45 +372,43 @@ func (t *Target) execute(ctx context.Context, operation, query string, request c
 	if err != nil {
 		t.count("admission", 1, operation, "rejected")
 		t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "rejected", Reason: "admission"})
-		return nil, fmt.Errorf("query concurrency limit: %w", err)
+		return nil, 0, fmt.Errorf("query concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer t.recordDBStats()
 
 	dbStarted := time.Now()
 	conn, release, err := t.timedSession(queryCtx)
 	if err != nil {
-		return nil, sanitizeDBError(err)
+		return nil, 0, sanitizeDBError(err)
 	}
 	defer release()
 	tx, err := conn.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "failed", Reason: "transaction_begin"})
-		return nil, sanitizeDBError(err)
+		return nil, 0, sanitizeDBError(err)
 	}
 	defer tx.Rollback()
 	if err := setStatementDeadline(queryCtx, tx); err != nil {
-		return nil, sanitizeDBError(err)
+		return nil, 0, sanitizeDBError(err)
 	}
 	rows, err := tx.QueryContext(queryCtx, query, request.Parameters...)
 	t.observe("database_to_rows", time.Since(dbStarted), operation)
 	if err != nil {
 		t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "failed", Reason: errorClass(err), Duration: time.Since(started)})
-		return nil, sanitizeDBError(err)
+		return nil, 0, sanitizeDBError(err)
 	}
 	defer rows.Close()
 
 	collectStarted := time.Now()
-	result, err := t.collectRows(rows, maxRows, t.limits.MaxResultBytes)
+	result, rowBytes, err := t.collectRows(rows, maxRows, t.limits.MaxResultBytes)
 	t.observe("collect", time.Since(collectStarted), operation)
 	if err != nil {
 		t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "failed", Reason: "result_collection"})
-		return nil, err
+		return nil, 0, err
 	}
 	result.QueryID = queryID
 	result.Target = t.config.Name
@@ -411,33 +416,41 @@ func (t *Target) execute(ctx context.Context, operation, query string, request c
 	result.Environment = t.config.Environment
 	result.Consistency = t.config.Consistency
 	result.Database = t.config.Database
+	result.CacheStatus = cacheStatus
 	result.DurationMS = time.Since(started).Milliseconds()
-	if err := enforceQueryBudget(result, t.limits.MaxResultBytes); err != nil {
-		return nil, err
+	// Rows were measured one at a time during collection. Only a result that
+	// does not fit with its envelope pays for whole-result encodings.
+	responseBytes, err := encodedQuerySize(result, rowBytes)
+	if err != nil {
+		return nil, 0, err
 	}
-	encodedResult, _ := json.Marshal(result)
-	responseBytes := len(encodedResult)
+	if responseBytes > t.limits.MaxResultBytes {
+		if responseBytes, err = enforceQueryBudget(result, t.limits.MaxResultBytes); err != nil {
+			return nil, 0, err
+		}
+	}
 	if operation == "query_explain" {
 		responseBytes += queryplan.Attach(result, t.limits.MaxResultBytes-responseBytes)
 	}
 	t.record(queryCtx, audit.Event{QueryID: queryID, Target: t.config.Name, Operation: operation, Fingerprint: validation.Fingerprint, Tables: validation.Tables, Decision: "allowed", Rows: result.RowCount, Truncated: result.Truncated, Duration: time.Since(started), ResponseBytes: responseBytes, CacheStatus: result.CacheStatus})
 	t.observe("total", time.Since(started), operation)
 	t.count("requests", 1, operation, "allowed")
-	return result, nil
+	return result, responseBytes, nil
 }
 
-func (t *Target) collectRows(rows *sql.Rows, maxRows, byteBudget int) (*core.QueryResult, error) {
+// collectRows also returns the summed encoded size of the retained rows.
+func (t *Target) collectRows(rows *sql.Rows, maxRows, byteBudget int) (*core.QueryResult, int, error) {
 	columnNames, err := rows.Columns()
 	if err != nil {
-		return nil, errors.New("read result columns")
+		return nil, 0, errors.New("read result columns")
 	}
 	columnTypes, err := rows.ColumnTypes()
 	if err != nil {
-		return nil, errors.New("read result column types")
+		return nil, 0, errors.New("read result column types")
 	}
 	columnNames = uniqueNames(columnNames)
 	if len(columnNames) > 1024 {
-		return nil, errors.New("query result has too many columns")
+		return nil, 0, errors.New("query result has too many columns")
 	}
 	columns := make([]core.Column, len(columnNames))
 	for i, name := range columnNames {
@@ -458,7 +471,7 @@ func (t *Target) collectRows(rows *sql.Rows, maxRows, byteBudget int) (*core.Que
 			destinations[i] = &values[i]
 		}
 		if err := rows.Scan(destinations...); err != nil {
-			return nil, errors.New("scan query result")
+			return nil, 0, errors.New("scan query result")
 		}
 		row := make(map[string]any, len(columnNames))
 		for i, value := range values {
@@ -470,7 +483,7 @@ func (t *Target) collectRows(rows *sql.Rows, maxRows, byteBudget int) (*core.Que
 		}
 		encoded, err := json.Marshal(row)
 		if err != nil {
-			return nil, errors.New("encode query result")
+			return nil, 0, errors.New("encode query result")
 		}
 		if resultBytes+len(encoded) > byteBudget {
 			result.Truncated = true
@@ -480,29 +493,49 @@ func (t *Target) collectRows(rows *sql.Rows, maxRows, byteBudget int) (*core.Que
 		result.Rows = append(result.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, sanitizeDBError(err)
+		return nil, 0, sanitizeDBError(err)
 	}
 	result.RowCount = len(result.Rows)
-	return result, nil
+	return result, resultBytes, nil
 }
 
-func enforceQueryBudget(result *core.QueryResult, maxBytes int) error {
+// encodedQuerySize returns exactly len(json.Marshal(result)) given the summed
+// encoded size of its rows: a row encodes to the same bytes alone as inside
+// the result, so only the small envelope is encoded here.
+func encodedQuerySize(result *core.QueryResult, rowBytes int) (int, error) {
+	shell := *result
+	if shell.Rows != nil {
+		shell.Rows = []map[string]any{}
+	}
+	encoded, err := json.Marshal(&shell)
+	if err != nil {
+		return 0, errors.New("encode query result")
+	}
+	return len(encoded) + rowBytes + max(0, len(result.Rows)-1), nil
+}
+
+// enforceQueryBudget trims trailing rows until the encoded result fits and
+// returns its final encoded size.
+func enforceQueryBudget(result *core.QueryResult, maxBytes int) (int, error) {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return errors.New("encode query result")
+		return 0, errors.New("encode query result")
 	}
 	if len(encoded) <= maxBytes {
-		return nil
+		return len(encoded), nil
 	}
+	// The complete row set does not fit, so at least one row is dropped and
+	// every candidate is measured as the truncated result it would become.
 	all := result.Rows
-	low, high := 0, len(all)
+	result.Truncated = true
+	low, high := 0, max(0, len(all)-1)
 	for low < high {
 		mid := (low + high + 1) / 2
 		result.Rows = all[:mid]
 		result.RowCount = mid
 		candidate, e := json.Marshal(result)
 		if e != nil {
-			return errors.New("encode query result")
+			return 0, errors.New("encode query result")
 		}
 		if len(candidate) <= maxBytes {
 			low = mid
@@ -515,12 +548,12 @@ func enforceQueryBudget(result *core.QueryResult, maxBytes int) error {
 	result.Truncated = true
 	encoded, err = json.Marshal(result)
 	if err != nil {
-		return errors.New("encode query result")
+		return 0, errors.New("encode query result")
 	}
 	if len(encoded) > maxBytes {
-		return errors.New("query result metadata exceeds configured result-byte limit")
+		return 0, errors.New("query result metadata exceeds configured result-byte limit")
 	}
-	return nil
+	return len(encoded), nil
 }
 
 func (t *Target) ListTables(ctx context.Context, pattern string, fresh bool) ([]core.TableSummary, error) {
@@ -570,7 +603,8 @@ func (t *Target) ListTables(ctx context.Context, pattern string, fresh bool) ([]
 			t.metadataCache.finish(key, nil, 0, false)
 		}
 	}()
-	query := "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA IN (" + t.metadataPlaceholders + ")"
+	// The statement continues after "SELECT <deadline hint>", added at execution.
+	query := " TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA IN (" + t.metadataPlaceholders + ")"
 	args := make([]any, 0, len(t.config.AllowedSchemas)+1)
 	for _, schema := range t.config.AllowedSchemas {
 		args = append(args, schema)
@@ -587,13 +621,15 @@ func (t *Target) ListTables(ctx context.Context, pattern string, fresh bool) ([]
 		return nil, fmt.Errorf("metadata concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}
 	defer t.recordDBStats()
-	rows, err := t.db.QueryContext(queryCtx, query, args...)
+	hint, err := catalogDeadlineHint(queryCtx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	rows, err := t.db.QueryContext(queryCtx, "SELECT "+hint+query, args...)
 	if err != nil {
 		return nil, sanitizeDBError(err)
 	}
@@ -702,8 +738,6 @@ func (t *Target) DescribeTable(ctx context.Context, schema, table string, fresh 
 		return nil, fmt.Errorf("metadata concurrency limit: %w", err)
 	}
 	defer permit.Release()
-	t.gate.RLock()
-	defer t.gate.RUnlock()
 	if err := t.requireHealthy(); err != nil {
 		return nil, err
 	}
@@ -749,8 +783,11 @@ func enforceMetadataBudget(value any, maximum int) error {
 }
 
 func (t *Target) describeColumns(ctx context.Context, schema, table string) ([]core.ColumnDescription, error) {
-	rows, err := t.db.QueryContext(ctx, `
-SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT,
+	hint, err := catalogDeadlineHint(ctx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	rows, err := t.db.QueryContext(ctx, "SELECT "+hint+` COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT,
        COLUMN_KEY, EXTRA, COLUMN_COMMENT
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
@@ -780,8 +817,11 @@ ORDER BY ORDINAL_POSITION`, schema, table)
 }
 
 func (t *Target) describeIndexes(ctx context.Context, schema, table string) ([]core.IndexDescription, error) {
-	rows, err := t.db.QueryContext(ctx, `
-SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+	hint, err := catalogDeadlineHint(ctx)
+	if err != nil {
+		return nil, sanitizeDBError(err)
+	}
+	rows, err := t.db.QueryContext(ctx, "SELECT "+hint+` INDEX_NAME, NON_UNIQUE, COLUMN_NAME
 FROM information_schema.STATISTICS
 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 ORDER BY INDEX_NAME, SEQ_IN_INDEX`, schema, table)
@@ -880,6 +920,11 @@ func (t *Target) requireHealthy() error {
 	return nil
 }
 
+// Rechecks share admission and pool budgets with requests, but never wait for
+// running queries: a target-wide writer lock would stall every new request
+// behind the longest in-flight read and then expire the check's own deadline.
+// Health and freshness are atomic, so new requests fail closed as soon as a
+// check fails or the last successful one is older than two intervals.
 func (t *Target) startPrivilegeRecheck() {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.maintenanceStop = cancel
@@ -893,30 +938,41 @@ func (t *Target) startPrivilegeRecheck() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				checkCtx, stop := context.WithTimeout(ctx, t.config.Connection.ConnectTimeout)
-				permit, err := t.admission.Acquire(checkCtx, t.config.Name, admission.Maintenance)
-				if err == nil {
-					t.gate.Lock()
-					_, grants, inspectErr := inspectIdentity(checkCtx, t.db)
-					err = inspectErr
-					if err == nil {
-						err = ValidateGrants(grants, t.config.AllowedSchemas)
-					}
-					if err == nil {
-						t.verifiedAt.Store(time.Now().UnixNano())
-						t.healthy.Store(true)
-					} else {
-						t.healthy.Store(false)
-					}
-					t.gate.Unlock()
-					permit.Release()
-				} else {
-					t.healthy.Store(false)
-				}
-				stop()
+				t.recheckPrivileges(ctx)
 			}
 		}
 	}()
+}
+
+func (t *Target) recheckPrivileges(ctx context.Context) {
+	checkCtx, stop := context.WithTimeout(ctx, t.config.Connection.ConnectTimeout)
+	defer stop()
+	permit, err := t.admission.Acquire(checkCtx, t.config.Name, admission.Maintenance)
+	if err != nil {
+		t.healthy.Store(false)
+		return
+	}
+	defer permit.Release()
+	conn, release, err := t.timedSession(checkCtx)
+	if err != nil {
+		t.healthy.Store(false)
+		return
+	}
+	defer release()
+	if err := setStatementDeadline(checkCtx, conn); err != nil {
+		t.healthy.Store(false)
+		return
+	}
+	_, grants, err := inspectIdentity(checkCtx, conn)
+	if err == nil {
+		err = ValidateGrants(grants, t.config.AllowedSchemas)
+	}
+	if err != nil {
+		t.healthy.Store(false)
+		return
+	}
+	t.verifiedAt.Store(time.Now().UnixNano())
+	t.healthy.Store(true)
 }
 
 func validateParameters(parameters []any, limits ...int) error {
